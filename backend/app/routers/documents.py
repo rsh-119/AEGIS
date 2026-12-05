@@ -29,7 +29,7 @@ PDF_UPLOAD_LIMIT = "20/minute"
 class AnalyzeRequest(BaseModel):
     text: str = Field(min_length=1, max_length=200_000)
     company: str | None = Field(default=None, max_length=120)
-    model: str = Field(default="deepseek", max_length=20)   # "groq" | "deepseek" | "minimax"
+    model: str = Field(default="deepseek", max_length=20)   # legacy tier id; only sets the output-token budget
 
 
 class AskRequest(BaseModel):

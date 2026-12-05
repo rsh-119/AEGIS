@@ -4,7 +4,7 @@ A `.gitignore` entry does NOT keep a file out of a Docker image. The build
 context is filtered by `.dockerignore` alone, and there was none — so
 `COPY . .` baked backend/.env, a file that is correctly gitignored and has
 never been committed, into every image at /app/.env. That single file held
-GROQ_API_KEY, GEMINI_API_KEY, NVIDIA_API_KEY, OPENROUTER_API_KEY,
+the AI provider API keys,
 INDIANAPI_KEY, ADMIN_API_KEY, the DATABASE_URL with its password, and —
 worst of the set — JWT_SECRET_KEY (forge any user's session) and
 TOTP_ENCRYPTION_KEY (decrypt every user's 2FA secret at rest).

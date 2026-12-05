@@ -1,49 +1,14 @@
 """
-ai_service.py — Multi-provider AI for Indian stock analysis.
+ai_service.py — AI for Indian stock analysis, served by OpenRouter only.
 
-Provider chain (automatic waterfall — each step tried only if prior step fails).
-`prefer_openrouter=True` tasks (Ask AI, portfolio/document Q&A) try step 5 FIRST,
-then fall through to the same chain from step 1 on failure:
+Single provider, single key, single model (settings.openrouter_model). There is
+no multi-provider waterfall and no model fallback list: a failed call returns
+{"error": ...} to the caller. The only retry is the one-shot schema repair in
+_call_validated (same model, temperature=0) when a response fails Pydantic
+validation.
+
   0. Prompt cache (20h TTL) — returns instantly for repeated calls
-  0.4 Gemini settings.gemini_model (gemini-3.6-flash)  (prefer_gemini=True ONLY —
-      portfolio review/ask — free-tier key, fast when it lands, but thin
-      quota so routine fallthrough to the rest of the chain is expected)
-  1. Groq    openai/gpt-oss-120b                  (primary — low latency, JSON-mode compliant)
-  2. Groq    openai/gpt-oss-20b                    (fallback #1 — faster, smaller)
-  5. OpenRouter  settings.openrouter_model         (nvidia/nemotron-3-super-120b-a12b:free)
-     OpenRouter  nvidia/nemotron-3-ultra-550b-a55b:free
-     OpenRouter  google/gemma-4-31b-it:free
-     OpenRouter  nvidia/nemotron-3-nano-30b-a3b:free
-  6. NVIDIA  settings.nvidia_model (z-ai/glm-5.2)  (last resort — correct but ~1-3 min queue)
-
-Verified 2026-08-19 by direct per-model test against Groq's live /models
-catalog: the previous primary/fallback pair (llama-3.3-70b-versatile,
-llama-3.1-8b-instant) had both been silently decommissioned by Groq — every
-call was 404ing straight through to OpenRouter, undetected because the
-waterfall's job is to fail quietly and move on. openai/gpt-oss-120b and
-openai/gpt-oss-20b are confirmed live, JSON-mode-compliant (response_format=
-json_object), and stream cleanly (~0.5-1.3s TTFB even at realistic ~1400-token
-prompts, finish_reason=stop with room under a 900-token budget despite a
-nonzero reasoning_tokens component — no Nemotron/Gemini-style budget-eating
-issue observed). qwen/qwen3.6-27b was tested and rejected — fails Groq's
-json_object validation outright. Don't re-add a model here without confirming
-it still resolves on Groq's console first (see the removed-model note below —
-this isn't the first time Groq has quietly dropped IDs this codebase relied
-on). Earlier note, still true: GLM-5.2 remains the most groundedness-accurate
-option but far slower (~80s) than the Groq primary — Groq staying primary is
-still the right call. Previously-listed "Groq specdec / llama-4-scout" and
-"NVIDIA MiniMax M2.7" fallback steps were removed — all three now return hard
-errors (decommissioned / 404 / EOL) from their providers, not real fallback
-capacity.
-
-analyze_document()'s named quality tiers ("deepseek" = Deep Reasoning,
-"minimax" = Standard — legacy frontend ids, not vendor names) used to hardcode
-qwen/qwen3-32b and llama-3.1-8b-instant. The same live-catalog check found both
-absent from Groq's list, so those two tiers 404'd on every call and fell
-through to this waterfall unnoticed. They are now configuration —
-DOC_MODEL_DETAILED / DOC_MODEL_STANDARD in core/config.py — defaulting to the
-two models verified live above, so the next decommissioning is an env change
-rather than a code change.
+  1. OpenRouter  settings.openrouter_model
 
 Four capabilities:
   • analyse_stock()    — valuation, risks, outlook (structured, data-cited)
@@ -55,7 +20,6 @@ Four capabilities:
 from __future__ import annotations
 
 import asyncio
-import functools
 import hashlib
 import json
 import logging
@@ -65,9 +29,6 @@ from collections import OrderedDict
 from collections.abc import AsyncGenerator
 
 import httpx
-from groq import AsyncGroq, RateLimitError, APIStatusError
-from openai import AsyncOpenAI
-from openai import RateLimitError as NvidiaRateLimitError, APIStatusError as NvidiaAPIStatusError
 from pydantic import BaseModel, ValidationError
 
 from app.core.config import get_settings
@@ -82,19 +43,12 @@ from app.services.prompts import portfolio as _p_portfolio
 logger   = logging.getLogger(__name__)
 settings = get_settings()
 
-# ── Sampling — tuned per task, not per provider ──────────────────────────────
-# Previously each provider hardcoded its own temperature (Groq/OpenRouter 0.15,
-# MiniMax 0.3, NVIDIA 0.6/top_p 0.95) — so the same task landed on wildly
-# different sampling depending purely on which provider answered the call,
-# and NVIDIA's 0.6 was a real outlier for fact-citation-heavy JSON. _chat_json
-# now takes an explicit per-task temperature and passes it to whichever
-# provider ends up serving the request, so sampling is consistent regardless
-# of where in the waterfall the answer came from.
+# ── Sampling — tuned per task ───────────────────────────────────────────────
 _TEMP_STRUCTURED    = 0.2   # fact-grounded JSON: analysis, health, Ask AI, document Q&A
 _TEMP_CONVERSATIONAL = 0.35  # portfolio review/Q&A — uncached, meant to read naturally
                              # run-to-run, but still grounded in the injected snapshot
 
-# ── Waterfall observability — in-memory, process-lifetime counters ──────────
+# ── AI call observability — in-memory, process-lifetime counters ──────────
 # Deliberately not Prometheus/Grafana (no metrics infra exists elsewhere in
 # this codebase) — just enough visibility to answer "which provider is
 # actually serving traffic" and "how often does schema validation fail" via
@@ -117,8 +71,8 @@ def public_result(result: dict) -> dict:
     """Strip internal, non-contract fields before an AI result crosses the HTTP
     boundary.
 
-    Every waterfall return path tags the payload with `_provider` (e.g.
-    "groq/openai/gpt-oss-120b") so latency can be attributed per provider/model
+    Every AI result is tagged the payload with `_provider` (e.g.
+    "openrouter/<model>") so latency can be attributed per provider/model
     in _record_call and get_provider_stats. That is operational telemetry, not
     part of any API contract — no frontend code reads it — and shipping it to
     clients publishes which vendor and which exact model serve each feature.
@@ -155,42 +109,14 @@ def get_repair_counts() -> dict:
     return dict(_repair_counts)
 
 
-_groq_client:     AsyncGroq   | None = None
-_nvidia_client:   AsyncOpenAI | None = None
-
-# ── Groq key pool — round-robins across all configured keys ──────────────────
-_groq_key_index: int = 0
-_groq_clients:   list[AsyncGroq] = []
-
-def _get_groq_pool() -> list[AsyncGroq]:
-    """Return one AsyncGroq client per configured key, building lazily."""
-    global _groq_clients
-    if not _groq_clients:
-        _groq_clients = [AsyncGroq(api_key=k) for k in settings.groq_keys if k]
-    return _groq_clients
-
-def _next_groq_client() -> AsyncGroq | None:
-    """Pick next Groq client in round-robin order."""
-    global _groq_key_index
-    pool = _get_groq_pool()
-    if not pool:
-        return None
-    client = pool[_groq_key_index % len(pool)]
-    _groq_key_index += 1
-    return client
-
 # ── Document analysis semaphore — limit concurrent AI calls ──────────────────
-# Each call uses ~4,500 tokens. Groq free: 12K tokens/min per key.
-# With N keys: budget = N × 12K. 2 concurrent slots per key keeps us within limit.
-# The semaphore is resized after settings load (see _build_doc_semaphore below).
+_DOC_CONCURRENCY = 2
 _DOC_SEMAPHORE: asyncio.Semaphore | None = None
 
 def _doc_semaphore() -> asyncio.Semaphore:
     global _DOC_SEMAPHORE
     if _DOC_SEMAPHORE is None:
-        n_keys = max(1, len(settings.groq_keys))
-        # 2 concurrent slots per key — leaves headroom for the chat waterfall
-        _DOC_SEMAPHORE = asyncio.Semaphore(n_keys * 2)
+        _DOC_SEMAPHORE = asyncio.Semaphore(_DOC_CONCURRENCY)
     return _DOC_SEMAPHORE
 
 # ── Request-level prompt cache ────────────────────────────────────────────────
@@ -242,56 +168,16 @@ class _PromptCache:
 
 _prompt_cache = _PromptCache(ttl=_PROMPT_CACHE_TTL)
 _OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
-_NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
-
-# Groq fallback models — each has a separate daily quota
-# Short leash for every Groq attempt except the last: a slow-but-not-erroring
-# Groq response otherwise sits inside asyncio.wait_for for the full
-# ai_timeout_seconds (60s) before the waterfall can even try the next model
-# or OpenRouter — burning most of a minute on an attempt that still has a
-# fallback waiting behind it. The final Groq model gets the full budget,
-# since nothing inside this provider is left to catch a failure after that.
-GROQ_FAST_TIMEOUT = 18  # seconds
-
-_GROQ_EXTRA_MODELS = [
-    "openai/gpt-oss-20b",
-    # "llama-3.3-70b-specdec", "meta-llama/llama-4-scout-17b-16e-instruct",
-    # "llama-3.1-8b-instant" (removed 2026-08-01 / 2026-08-19 respectively) all
-    # now hard-fail (decommissioned / 404) on every call, verified by direct
-    # per-model test each time. Don't re-add a model here without confirming
-    # it still resolves on Groq's /models list first — see module docstring.
-]
-
-# OpenRouter free fallbacks
-_OPENROUTER_EXTRA_MODELS = [
-    "nvidia/nemotron-3-ultra-550b-a55b:free",
-    "google/gemma-4-31b-it:free",
-    "nvidia/nemotron-3-nano-30b-a3b:free",
-]
+_AI_UNAVAILABLE = "AI temporarily unavailable. Try again in a few minutes."
 
 
-# ── Provider clients ──────────────────────────────────────────────────────────
-
-def _get_groq() -> AsyncGroq | None:
-    """Single-client getter (used by chat waterfall). Doc analysis uses _next_groq_client()."""
-    global _groq_client
-    if not settings.groq_api_key:
-        return None
-    if _groq_client is None:
-        _groq_client = AsyncGroq(api_key=settings.groq_api_key)
-    return _groq_client
-
-
-def _get_nvidia() -> AsyncOpenAI | None:
-    global _nvidia_client
-    if not settings.nvidia_api_key:
-        return None
-    if _nvidia_client is None:
-        _nvidia_client = AsyncOpenAI(
-            base_url=_NVIDIA_BASE_URL,
-            api_key=settings.nvidia_api_key,
-        )
-    return _nvidia_client
+def _openrouter_headers() -> dict:
+    return {
+        "Authorization": f"Bearer {settings.openrouter_api_key}",
+        "Content-Type":  "application/json",
+        "HTTP-Referer":  "https://aegis.app",
+        "X-Title":       "AEGIS Stock Intelligence",
+    }
 
 
 def _parse_json(raw: str | None) -> dict:
@@ -307,74 +193,13 @@ def _parse_json(raw: str | None) -> dict:
     return json.loads(text.strip())
 
 
-# ── NVIDIA / DeepSeek call ────────────────────────────────────────────────────
-
-async def _call_nvidia(system: str, user: str, max_tokens: int, model: str | None = None, temperature: float | None = None) -> dict:
-    client = _get_nvidia()
-    if client is None:
-        raise RuntimeError("NVIDIA_API_KEY not configured")
-    resp = await asyncio.wait_for(
-        client.chat.completions.create(
-            model=model or settings.nvidia_model,
-            messages=[
-                {"role": "system", "content": system},
-                {"role": "user",   "content": user},
-            ],
-            temperature=temperature if temperature is not None else _TEMP_STRUCTURED,
-            top_p=0.9,
-            max_tokens=max_tokens,
-            # DeepSeek-only knob; GLM and other NVIDIA models reject/ignore it
-            extra_body=(
-                {"chat_template_kwargs": {"thinking": True, "reasoning_effort": "high"}}
-                if "deepseek" in (model or settings.nvidia_model)
-                else None
-            ),
-            stream=False,
-        ),
-        timeout=max(settings.ai_timeout_seconds, 180),
-    )
-    content = resp.choices[0].message.content
-    return _parse_json(content)
-
-
-
-# ── Groq call ─────────────────────────────────────────────────────────────────
-
-async def _call_groq(
-    system: str, user: str, max_tokens: int, model: str | None = None,
-    temperature: float | None = None, timeout: float | None = None,
-) -> dict:
-    # Use round-robin pool if multiple keys are configured, else fall back to single client
-    client = _next_groq_client() or _get_groq()
-    if client is None:
-        raise RuntimeError("GROQ_API_KEY not configured")
-    resp = await asyncio.wait_for(
-        client.chat.completions.create(
-            model=model or settings.groq_model,
-            messages=[
-                {"role": "system", "content": system},
-                {"role": "user",   "content": user},
-            ],
-            temperature=temperature if temperature is not None else _TEMP_STRUCTURED,
-            max_tokens=max_tokens,
-            response_format={"type": "json_object"},
-        ),
-        # Caller-supplied timeout (see the Groq loop in _chat_json) falls
-        # back to the full ai_timeout_seconds when not given, so any other
-        # call site keeps the old behavior unchanged.
-        timeout=timeout if timeout is not None else settings.ai_timeout_seconds,
-    )
-    return _parse_json(resp.choices[0].message.content)
-
-
 # ── OpenRouter call ───────────────────────────────────────────────────────────
 
-async def _call_openrouter(system: str, user: str, max_tokens: int, model: str | None = None, temperature: float | None = None) -> dict:
+async def _call_openrouter(system: str, user: str, max_tokens: int, temperature: float | None = None) -> dict:
     if not settings.openrouter_api_key:
         raise RuntimeError("OPENROUTER_API_KEY not configured")
-    _model = model or settings.openrouter_model
     payload = {
-        "model": _model,
+        "model": settings.openrouter_model,
         "messages": [
             {"role": "system", "content": system},
             {"role": "user",   "content": user},
@@ -387,83 +212,13 @@ async def _call_openrouter(system: str, user: str, max_tokens: int, model: str |
         # back empty. Disable it; models without the switch simply ignore this.
         "reasoning": {"enabled": False},
     }
-    headers = {
-        "Authorization": f"Bearer {settings.openrouter_api_key}",
-        "Content-Type":  "application/json",
-        "HTTP-Referer":  "https://aegis.app",
-        "X-Title":       "AEGIS Stock Intelligence",
-    }
     async with httpx.AsyncClient(timeout=settings.ai_timeout_seconds) as http:
-        r = await http.post(_OPENROUTER_URL, json=payload, headers=headers)
+        r = await http.post(_OPENROUTER_URL, json=payload, headers=_openrouter_headers())
         r.raise_for_status()
         data = r.json()
         raw  = data["choices"][0]["message"]["content"]
         return _parse_json(raw)
 
-
-_GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-
-
-# ── Gemini call — free-tier key, used only as a fast first attempt for the
-#    portfolio review/ask paths (see prefer_gemini below), not a general
-#    fallback. Called via raw httpx (same pattern as OpenRouter/NVIDIA) —
-#    no google-generativeai SDK dependency needed. ───────────────────────────
-
-async def _call_gemini(system: str, user: str, max_tokens: int, temperature: float) -> dict:
-    if not settings.gemini_api_key:
-        raise RuntimeError("GEMINI_API_KEY not configured")
-    url = _GEMINI_URL.format(model=settings.gemini_model)
-    body = {
-        "system_instruction": {"parts": [{"text": system}]},
-        "contents": [{"parts": [{"text": user}]}],
-        "generationConfig": {
-            "responseMimeType": "application/json",
-            "maxOutputTokens": max_tokens,
-            "temperature": temperature,
-            # Gemini 3.x's internal "thinking" otherwise eats the whole
-            # maxOutputTokens budget before writing any answer text — same
-            # failure mode as the Nemotron reasoning-stream issue handled in
-            # _call_openrouter, just a different knob. thinkingBudget: 0 is
-            # rejected as invalid by this model; 1 is the practical minimum
-            # (verified empirically) and keeps this fast-path attempt fast.
-            "thinkingConfig": {"thinkingBudget": 1},
-        },
-    }
-    async with httpx.AsyncClient(timeout=30) as http:
-        r = await http.post(url, params={"key": settings.gemini_api_key}, json=body)
-        r.raise_for_status()
-        data = r.json()
-        text = data["candidates"][0]["content"]["parts"][0]["text"]
-        return _parse_json(text)
-
-
-async def _gemini_attempt(
-    system: str, user: str, max_tokens: int, use_cache: bool, errors: list[str],
-    schema: type[BaseModel] | None = None, temperature: float = _TEMP_STRUCTURED,
-) -> dict | None:
-    """Try Gemini; None if unconfigured or it fails (free tier — quota/429
-    errors are routine, not exceptional). Caller falls through to the normal
-    waterfall on None."""
-    if not settings.gemini_api_key:
-        errors.append("Gemini: no API key")
-        return None
-    try:
-        result = await _call_validated(_call_gemini, system, user, max_tokens, schema, temperature)
-        result.setdefault("_provider", f"gemini/{settings.gemini_model}")
-        if use_cache:
-            _prompt_cache.set(system, user, result)
-        return result
-    except httpx.HTTPStatusError as e:
-        errors.append(f"Gemini: HTTP {e.response.status_code}")
-        logger.warning("Gemini: HTTP %s — falling back", e.response.status_code)
-        return None
-    except (asyncio.TimeoutError, json.JSONDecodeError, ValidationError, Exception) as e:
-        errors.append(f"Gemini: {type(e).__name__}")
-        logger.warning("Gemini error: %s — falling back", e)
-        return None
-
-
-# ── Unified waterfall: NVIDIA → Groq → OpenRouter ────────────────────────────
 
 def _repair_prompt(user: str, errors: str) -> str:
     return (
@@ -482,9 +237,7 @@ async def _call_validated(
     at temperature=0 (independent of the task temperature — a repair pass wants
     the most deterministic output possible) with the validation errors appended
     to the prompt. If the repair also fails validation, the ValidationError
-    propagates — the waterfall's existing except-Exception handling in each
-    provider block treats that exactly like any other provider failure and
-    moves on to the next one."""
+    propagates and _chat_json turns it into an {"error": ...} result."""
     result = await call_fn(system, user, max_tokens, temperature=temperature)
     if schema is None:
         return result
@@ -499,173 +252,40 @@ async def _call_validated(
         return result
 
 
-async def _openrouter_attempt(
-    system: str, user: str, max_tokens: int, use_cache: bool, errors: list[str],
-    schema: type[BaseModel] | None = None, temperature: float = _TEMP_STRUCTURED,
-) -> dict | None:
-    """Try OpenRouter primary + free fallbacks; None if all fail."""
-    if not settings.openrouter_api_key:
-        errors.append("OpenRouter: no API key")
-        return None
-    for ormodel in [settings.openrouter_model] + _OPENROUTER_EXTRA_MODELS:
-        try:
-            logger.info("Trying OpenRouter model: %s", ormodel)
-            call_fn = functools.partial(_call_openrouter, model=ormodel)
-            result = await _call_validated(call_fn, system, user, max_tokens, schema, temperature)
-            result.setdefault("_provider", f"openrouter/{ormodel}")
-            if use_cache:
-                _prompt_cache.set(system, user, result)
-            return result
-        except httpx.HTTPStatusError as e:
-            if e.response.status_code == 429:
-                errors.append(f"OpenRouter/{ormodel}: rate-limited")
-                logger.warning("OpenRouter/%s: rate-limited — trying next model", ormodel)
-                continue
-            errors.append(f"OpenRouter/{ormodel}: HTTP {e.response.status_code}")
-            break
-        except (asyncio.TimeoutError, json.JSONDecodeError, ValidationError, Exception) as e:
-            errors.append(f"OpenRouter/{ormodel}: {type(e).__name__}")
-            logger.error("OpenRouter/%s error: %s", ormodel, e)
-            break
-    return None
-
-
 async def _chat_json(
     system: str, user: str, max_tokens: int = 1200,
-    use_cache: bool = True, prefer_openrouter: bool = False, prefer_gemini: bool = False,
+    use_cache: bool = True,
     schema: type[BaseModel] | None = None, temperature: float = _TEMP_STRUCTURED,
-    preferred_groq_model: str | None = None,
 ) -> dict:
-    """
-    Multi-model waterfall — Groq (primary) → NVIDIA DeepSeek → OpenRouter.
-    Prompt-level cache: identical (system, user) pairs return cached result
-    within 20 hours without hitting any provider.
-    Moves to the next provider on any error. Returns a dict; never raises.
-    If `schema` is given, each provider's JSON is validated against it with
-    one repair-retry (temperature=0) before being accepted; a response that
-    still fails validation after the repair is treated as that provider
-    failing, and the waterfall moves on to the next one.
-    `temperature` is applied uniformly to whichever provider ends up serving
-    the request — sampling is tuned per task (see _TEMP_STRUCTURED /
-    _TEMP_CONVERSATIONAL), not left to whatever a given provider defaults to.
-    `prefer_gemini` tries the free-tier Gemini key first (fast, but quota is
-    thin — expect routine fallthrough), used only by portfolio review/ask.
-    `preferred_groq_model` moves a specific model to the front of the Groq
-    attempt order (e.g. the small/fast instant model for a simple lookup
-    query) without dropping the rest of the chain — if that model fails, the
-    normal Groq fallback list and the full waterfall below still apply.
+    """One OpenRouter call (plus the schema repair retry). Returns a dict and
+    never raises — any failure becomes {"error": ...}.
+    Prompt-level cache: identical (system, user) pairs return the cached
+    result within 20 hours without hitting the provider. use_cache=False for
+    live-data prompts (portfolio review/Q&A) where a fresh call is expected.
     """
     t0 = time.monotonic()
-
-    # ── 0. Prompt cache — skip all providers for repeated calls.
-    #    use_cache=False for live-data prompts (e.g. portfolio review/Q&A)
-    #    where a fresh model call is expected every time. ─────────────────────
     if use_cache:
         cached = _prompt_cache.get(system, user)
         if cached is not None:
-            logger.debug("Prompt cache hit — skipping provider calls")
+            logger.debug("Prompt cache hit — skipping provider call")
             _record_call("cache", time.monotonic() - t0)
             return cached
 
-    errors: list[str] = []
-    openrouter_tried = False
+    model = settings.openrouter_model
+    try:
+        result = await _call_validated(_call_openrouter, system, user, max_tokens, schema, temperature)
+    except httpx.HTTPStatusError as e:
+        logger.error("OpenRouter/%s: HTTP %s", model, e.response.status_code)
+        return {"error": _AI_UNAVAILABLE}
+    except Exception as e:
+        logger.error("OpenRouter/%s: %s: %s", model, type(e).__name__, e)
+        return {"error": _AI_UNAVAILABLE}
 
-    # ── 0.4 Gemini (free tier) — fast first attempt for portfolio review/ask
-    #    only. Falls through to the normal chain (including OpenRouter below)
-    #    on any failure — free-tier quota exhaustion is expected, not fatal. ──
-    if prefer_gemini:
-        result = await _gemini_attempt(system, user, max_tokens, use_cache, errors, schema, temperature)
-        if result is not None:
-            _record_call(result.get("_provider", "gemini"), time.monotonic() - t0)
-            return result
-        logger.info("Gemini route failed/unavailable — falling back")
-
-    # ── 0.5 Preferred route: OpenRouter's Nemotron-120B leads for tasks that
-    #    want detailed, context-grounded prose (Ask AI, portfolio/document Q&A);
-    #    everything else keeps the fast Groq path. Falls through to the normal
-    #    chain on failure. ────────────────────────────────────────────────────
-    if prefer_openrouter:
-        openrouter_tried = True
-        result = await _openrouter_attempt(system, user, max_tokens, use_cache, errors, schema, temperature)
-        if result is not None:
-            _record_call(result.get("_provider", "openrouter"), time.monotonic() - t0)
-            return result
-        logger.warning("Preferred OpenRouter route failed — falling back to Groq chain")
-
-    # ── 1. Groq — primary (fast path; GLM fallback is slow but capable) ──────
-    if settings.groq_api_key:
-        groq_models = [settings.groq_model] + _GROQ_EXTRA_MODELS
-        if preferred_groq_model:
-            groq_models = [preferred_groq_model] + [m for m in groq_models if m != preferred_groq_model]
-        for i, gmodel in enumerate(groq_models):
-            # Every attempt but the last gets GROQ_FAST_TIMEOUT, not the full
-            # ai_timeout_seconds — see that constant's docstring. The last
-            # model in the chain gets the full budget since OpenRouter/NVIDIA
-            # are the only things left to catch a failure after it.
-            is_last = i == len(groq_models) - 1
-            groq_timeout = settings.ai_timeout_seconds if is_last else min(settings.ai_timeout_seconds, GROQ_FAST_TIMEOUT)
-            try:
-                call_fn = functools.partial(_call_groq, model=gmodel, timeout=groq_timeout)
-                result = await _call_validated(call_fn, system, user, max_tokens, schema, temperature)
-                result.setdefault("_provider", f"groq/{gmodel}")
-                if gmodel != settings.groq_model:
-                    logger.info("Groq fallback succeeded: %s", gmodel)
-                if use_cache:
-                    _prompt_cache.set(system, user, result)
-                _record_call(result["_provider"], time.monotonic() - t0)
-                return result
-            except RateLimitError:
-                errors.append(f"Groq/{gmodel}: 429 rate-limited")
-                logger.warning("Groq/%s: 429 rate-limited — trying next model", gmodel)
-            except APIStatusError as e:
-                status = getattr(e, "status_code", 0)
-                if status in (400, 413, 422):
-                    errors.append(f"Groq/{gmodel}: HTTP {status}")
-                    logger.warning("Groq/%s: HTTP %s — trying next model", gmodel, status)
-                else:
-                    errors.append(f"Groq/{gmodel}: HTTP {status}")
-                    logger.warning("Groq/%s: HTTP %s — trying NVIDIA/GLM", gmodel, status)
-                    break
-            except (asyncio.TimeoutError, json.JSONDecodeError, ValidationError, Exception) as e:
-                errors.append(f"Groq/{gmodel}: {type(e).__name__}")
-                logger.warning("Groq/%s: %s — trying NVIDIA/GLM", gmodel, e)
-                break
-    else:
-        errors.append("Groq: no API key")
-
-    # ── OpenRouter (skipped when the preferred route already tried it) ───────
-    if not openrouter_tried:
-        result = await _openrouter_attempt(system, user, max_tokens, use_cache, errors, schema, temperature)
-        if result is not None:
-            _record_call(result.get("_provider", "openrouter"), time.monotonic() - t0)
-            return result
-
-    # ── NVIDIA (GLM-5.2) — last resort: correct output but ~2-3 min queue ────
-    if settings.nvidia_api_key:
-        try:
-            result = await _call_validated(_call_nvidia, system, user, max_tokens, schema, temperature)
-            result.setdefault("_provider", f"nvidia/{settings.nvidia_model}")
-            if use_cache:
-                _prompt_cache.set(system, user, result)
-            _record_call(result["_provider"], time.monotonic() - t0)
-            return result
-        except NvidiaRateLimitError:
-            errors.append("NVIDIA: 429 rate-limited")
-            logger.warning("NVIDIA: 429 rate-limited — giving up")
-        except NvidiaAPIStatusError as e:
-            status = getattr(e, "status_code", 0)
-            errors.append(f"NVIDIA: HTTP {status}")
-            logger.warning("NVIDIA: HTTP %s — giving up", status)
-        except (asyncio.TimeoutError, json.JSONDecodeError, Exception) as e:
-            errors.append(f"NVIDIA: {type(e).__name__}: {e}")
-            logger.warning("NVIDIA: %s — giving up", e)
-    else:
-        errors.append("NVIDIA: no API key")
-
-
-    summary = " | ".join(errors)
-    logger.error("All AI providers exhausted: %s", summary)
-    return {"error": "AI temporarily unavailable — all providers busy. Try again in a few minutes."}
+    result.setdefault("_provider", f"openrouter/{model}")
+    if use_cache:
+        _prompt_cache.set(system, user, result)
+    _record_call(result["_provider"], time.monotonic() - t0)
+    return result
 
 
 # ── Helper: pre-compute derived metrics ──────────────────────────────────────
@@ -877,12 +497,12 @@ async def analyse_stock(quote: dict, signals: list[str], hist: dict, sentiment: 
     # 3200, not 2800: measured real completions across several tickers
     # (2026-08-27) ranged 2012-2800+, with RELIANCE.NS actually hitting the
     # old 2800 ceiling and truncating (finish_reason="length") — a truncated
-    # response can't parse as JSON, so that's a wasted full generation
-    # before the waterfall even gets to try the next provider. Raised, not
-    # lowered, specifically to stop that failure mode for verbose tickers.
+    # response can't parse as JSON, so that's a wasted full generation.
+    # Raised, not lowered, specifically to stop that failure mode for
+    # verbose tickers.
     result = await _chat_json(_p_analysis.SYSTEM, user, max_tokens=3200, schema=AnalysisResponse)
     if "error" not in result:
-        await cache_service.set(cache_key, result, model=settings.groq_model)
+        await cache_service.set(cache_key, result, model=settings.openrouter_model)
     return result
 
 
@@ -905,7 +525,7 @@ async def diagnose_health(quote: dict, hist: dict, sentiment: dict, articles: li
     # margin to trim from, unlike analyse_stock's ceiling above.
     result = await _chat_json(_p_health.SYSTEM, user, max_tokens=1500, schema=HealthResponse)
     if "error" not in result:
-        await cache_service.set(cache_key, result, model=settings.groq_model)
+        await cache_service.set(cache_key, result, model=settings.openrouter_model)
     return result
 
 
@@ -1051,16 +671,7 @@ async def answer(
         quote.get("ticker") if quote else None, intent, len(user) // 4,
     )
     from app.schemas import AskResponse
-    # "ratios" intent skips the Nemotron-first preferred route and goes
-    # straight to Groq's small/fast model — simple lookups don't need the
-    # slower, more detailed-prose model. Everything else keeps the existing
-    # prefer_openrouter=True behavior unchanged.
-    preferred_model = "openai/gpt-oss-20b" if intent == "ratios" else None
-    return await _chat_json(
-        _p_ask.ANSWER_SYSTEM, user, max_tokens=900,
-        prefer_openrouter=(preferred_model is None), schema=AskResponse,
-        preferred_groq_model=preferred_model,
-    )
+    return await _chat_json(_p_ask.ANSWER_SYSTEM, user, max_tokens=900, schema=AskResponse)
 
 
 async def stream_answer(
@@ -1070,21 +681,18 @@ async def stream_answer(
     articles: list[dict] | None = None,
     bulk_deals: list[dict] | None = None,
 ) -> AsyncGenerator[str, None]:
-    """Streaming counterpart to answer() — Groq only, no schema validation,
-    no repair-retry, no multi-provider waterfall. This is a deliberate scope
-    cut, not an oversight: you can't validate a Pydantic schema before the
-    full response has arrived, and you can't silently swap providers after
-    partial text is already rendered in the user's chat bubble. The caller
-    (routers/ai.py's /ask-stream) covers the resilience gap with a
-    peek-before-commit fallback to the normal answer() waterfall if this
-    generator produces nothing within its timeout.
+    """Streaming counterpart to answer() via OpenRouter's SSE stream — no
+    schema validation and no repair-retry (a schema can't be validated before
+    the full response has arrived). Raises if the stream can't be opened;
+    routers/ai.py's /ask-stream turns that into an error response.
 
     Output format is NOT pure JSON: plain prose answer text, then a literal
     "___METADATA___" delimiter line, then a trailing single-line JSON blob
     — see ANSWER_STREAM_SYSTEM. response_format is intentionally omitted
-    from the Groq call because of this (Groq's JSON mode requires the whole
-    completion to be valid JSON, which this format isn't).
+    because of this (JSON mode requires the whole completion to be JSON).
     """
+    if not settings.openrouter_api_key:
+        raise RuntimeError("OPENROUTER_API_KEY not configured")
     intent = _classify_intent(question)
     grounding = _build_ask_grounding(quote, hist, articles, bulk_deals, intent)
     user = json.dumps({"question": question, "context": grounding}, default=str)
@@ -1093,25 +701,38 @@ async def stream_answer(
         quote.get("ticker") if quote else None, intent, len(user) // 4,
     )
 
-    client = _next_groq_client() or _get_groq()
-    if client is None:
-        raise RuntimeError("GROQ_API_KEY not configured")
-
-    model = "openai/gpt-oss-20b" if intent == "ratios" else settings.groq_model
-    stream = await client.chat.completions.create(
-        model=model,
-        messages=[
+    payload = {
+        "model": settings.openrouter_model,
+        "messages": [
             {"role": "system", "content": _p_ask.ANSWER_STREAM_SYSTEM},
             {"role": "user", "content": user},
         ],
-        temperature=_TEMP_STRUCTURED,
-        max_tokens=900,
-        stream=True,
-    )
-    async for chunk in stream:
-        delta = chunk.choices[0].delta.content
-        if delta:
-            yield delta
+        "temperature": _TEMP_STRUCTURED,
+        "max_tokens": 900,
+        "stream": True,
+        "reasoning": {"enabled": False},
+    }
+    async with httpx.AsyncClient(timeout=settings.ai_timeout_seconds) as http:
+        async with http.stream("POST", _OPENROUTER_URL, json=payload, headers=_openrouter_headers()) as r:
+            r.raise_for_status()
+            async for line in r.aiter_lines():
+                # SSE: "data: {...}" events, ": OPENROUTER PROCESSING" keep-alive
+                # comments, and a final "data: [DONE]".
+                if not line.startswith("data: "):
+                    continue
+                data = line[6:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    event = json.loads(data)
+                except json.JSONDecodeError:
+                    continue
+                if "error" in event:
+                    raise RuntimeError(f"OpenRouter stream error: {event['error']}")
+                choices = event.get("choices") or []
+                delta = (choices[0].get("delta") or {}).get("content") if choices else None
+                if delta:
+                    yield delta
 
 
 # ── 3b. Free-form chat (no ticker required) ──────────────────────────────────
@@ -1128,7 +749,7 @@ async def chat(message: str, history_text: str, grounding: dict) -> dict:
     parts.append(f"CURRENT MESSAGE: {message}")
     user = "\n\n".join(parts)
     from app.schemas import ChatResponse
-    return await _chat_json(_p_chat.SYSTEM, user, max_tokens=2000, prefer_openrouter=True, schema=ChatResponse)
+    return await _chat_json(_p_chat.SYSTEM, user, max_tokens=2000, schema=ChatResponse)
 
 
 # ── 4. Document analysis ──────────────────────────────────────────────────────
@@ -1143,7 +764,6 @@ def _doc_cache_key(text: str, model: str) -> str:
 async def analyze_document(text: str, company: str | None = None, model: str = "deepseek") -> dict:
     """Deep analysis of an uploaded concall transcript / annual report / investor presentation."""
     model = model.lower()
-    t0 = time.monotonic()
 
     # ── Redis doc cache — same PDF + model → instant result, no API call ────
     cache_key = _doc_cache_key(text, model)
@@ -1188,35 +808,10 @@ async def analyze_document(text: str, company: str | None = None, model: str = "
                 logger.warning("Doc cache write failed for %s: %s", cache_key, exc)
             return result
 
-        # ── Named quality tiers ──────────────────────────────────────────────
-        # "deepseek"/"minimax" are the frontend's legacy tier ids for "Deep
-        # Reasoning" and "Standard Analysis"; neither ever called DeepSeek or
-        # MiniMax. The model each maps to is configuration now
-        # (DOC_MODEL_DETAILED / DOC_MODEL_STANDARD) rather than a literal,
-        # because the previous literals (qwen/qwen3-32b, llama-3.1-8b-instant)
-        # were both silently dropped by Groq and 404'd on every call.
-        #
-        # An unset model, or any failure, falls through to the full waterfall
-        # below — so a tier going stale degrades quality, never availability.
-        tier_model, tier_tokens = {
-            "deepseek": (settings.doc_model_detailed, 3500),
-            "minimax":  (settings.doc_model_standard, 3000),
-        }.get(model, (None, 0))
-
-        if tier_model:
-            try:
-                logger.info("analyze_document: %s tier via Groq %s", model, tier_model)
-                call_fn = functools.partial(_call_groq, model=tier_model)
-                result = await _call_validated(call_fn, system, user, tier_tokens, DocumentAnalysisResponse, _TEMP_STRUCTURED)
-                result.setdefault("_provider", f"groq/{tier_model}")
-                _record_call(result["_provider"], time.monotonic() - t0)
-                return _save(result)
-            except Exception as e:
-                logger.warning("analyze_document: %s (%s) failed — falling back to the waterfall: %s",
-                               model, tier_model, e)
-
-        # ── Quick read / fallback: the full provider waterfall ────────────────
-        result = await _chat_json(system, user, max_tokens=3000, schema=DocumentAnalysisResponse)
+        # "deepseek" (Deep Reasoning) gets a larger output budget than the
+        # other legacy tier ids — same model either way.
+        max_tokens = 3500 if model == "deepseek" else 3000
+        result = await _chat_json(system, user, max_tokens=max_tokens, schema=DocumentAnalysisResponse)
         if "error" not in result:
             _save(result)
         return result
@@ -1230,24 +825,19 @@ async def ask_document(text: str, question: str, company: str | None = None) -> 
         "document": text,
     }, default=str)
     from app.schemas import AskResponse
-    return await _chat_json(_p_ask.ASK_DOCUMENT_SYSTEM, user, max_tokens=900, prefer_openrouter=True, schema=AskResponse)
+    return await _chat_json(_p_ask.ASK_DOCUMENT_SYSTEM, user, max_tokens=900, schema=AskResponse)
 
 
 async def review_portfolio(context: str) -> dict:
     """Structured portfolio review — an overall verdict, 3-4 typed observations
     (each with a reasoned insight and a concrete action), and a per-holding
-    news sentiment read (green/red flag friendly). Tries the free-tier Gemini
-    key first (prefer_gemini=True — fast, but expect routine fallthrough on
-    quota), then leads with Nemotron via OpenRouter (prefer_openrouter=True)
-    for the more detailed, context-heavy prose this now requires — falls back
-    through the normal Groq/GLM chain on failure. Uncached at this layer — the
+    news sentiment read (green/red flag friendly). Uncached at this layer — the
     router (routers/portfolio.py) does its own content-addressed caching with
     an explicit "Run again" bypass, so "uncached" here just means every call
     into this function is a genuine model pass."""
     from app.schemas import PortfolioReviewResponse
     result = await _chat_json(
         _p_portfolio.REVIEW_SYSTEM, context, max_tokens=1800, use_cache=False,
-        prefer_openrouter=True, prefer_gemini=True,
         temperature=_TEMP_CONVERSATIONAL, schema=PortfolioReviewResponse,
     )
 
@@ -1298,7 +888,7 @@ async def ask_portfolio(question: str, context: str) -> dict:
     user = f"PORTFOLIO SNAPSHOT:\n{context}\n\nQUESTION: {question}"
     result = await _chat_json(
         _p_portfolio.ASK_SYSTEM, user, max_tokens=900, use_cache=False,
-        prefer_openrouter=True, prefer_gemini=True, temperature=_TEMP_CONVERSATIONAL,
+        temperature=_TEMP_CONVERSATIONAL,
     )
     answer = str(result.get("answer") or "").strip()
     followups = [str(f).strip() for f in (result.get("followups") or []) if str(f).strip()][:2]

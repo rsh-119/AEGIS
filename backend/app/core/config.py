@@ -14,50 +14,13 @@ class Settings(BaseSettings):
     # silently reconnecting to whatever used to be at the old default.
     database_url: str
 
-    nvidia_api_key: str = ""
-    nvidia_model: str = "deepseek-ai/deepseek-v4-flash"
-
-    groq_api_key: str = ""
-    groq_api_key_2: str = ""   # optional 2nd Groq key — doubles token budget
-    groq_api_key_3: str = ""   # optional 3rd Groq key — triples token budget
-    groq_model: str = "openai/gpt-oss-120b"
+    openrouter_api_key: str = ""
+    openrouter_model: str = "nvidia/nemotron-3-ultra-550b-a55b:free"
 
     @property
-    def groq_keys(self) -> list[str]:
-        """All configured Groq API keys, deduplicated."""
-        keys = []
-        for k in [self.groq_api_key, self.groq_api_key_2, self.groq_api_key_3]:
-            if k and k not in keys:
-                keys.append(k)
-        return keys
-
-    # ── Document analysis tiers (services/ai_service.py::analyze_document) ──
-    # The frontend's concall/document UI offers three quality tiers and sends
-    # legacy ids for them ("deepseek" = Deep Reasoning, "minimax" = Standard,
-    # "groq" = Quick Read). Those ids are NOT model names and never were.
-    #
-    # They used to map to hardcoded Groq ids — qwen/qwen3-32b and
-    # llama-3.1-8b-instant — both of which Groq has since dropped from its
-    # catalog, so the "detailed" and "standard" tiers 404'd on every call and
-    # fell through to the generic waterfall without anyone noticing. Model ids
-    # belong in configuration for exactly that reason: a decommissioned model
-    # should be a one-line env change, not a code change.
-    #
-    # Defaults are the two models verified live against Groq's /models catalog
-    # and confirmed JSON-mode compliant (see ai_service.py's module docstring).
-    # Set either to "" to disable that tier — it then falls through to the full
-    # provider waterfall, which is the same behaviour as the tier failing.
-    doc_model_detailed: str = "openai/gpt-oss-120b"
-    doc_model_standard: str = "openai/gpt-oss-20b"
-
-    openrouter_api_key: str = ""
-    openrouter_model: str = "nvidia/nemotron-3-super-120b-a12b:free"
-
-    # Free-tier key — used as a fast first attempt for the two interactive,
-    # latency-sensitive AI paths only (portfolio review + portfolio ask), not
-    # a general-purpose fallback. See ai_service.py's _call_gemini/prefer_gemini.
-    gemini_api_key: str = ""
-    gemini_model: str = "gemini-3.6-flash"
+    def ai_configured(self) -> bool:
+        """OpenRouter is the only AI provider (services/ai_service.py)."""
+        return bool(self.openrouter_api_key)
 
     redis_url: str = "redis://localhost:6379"
     indianapi_key: str = ""

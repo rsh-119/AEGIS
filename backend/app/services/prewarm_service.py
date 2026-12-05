@@ -1,7 +1,7 @@
 """
 prewarm_service.py — background task that keeps AI Summary/Company Health
 warm for a small set of popular tickers, so a real visitor rarely hits the
-cold-cache path that runs the full Groq/OpenRouter/NVIDIA waterfall live.
+cold-cache path that makes a live OpenRouter call.
 
 Same rationale as home_refresh_service.py's HomeRefreshTask (a simple
 asyncio loop, checked cheaply and often, doing real work rarely) — this is
@@ -90,7 +90,7 @@ class AIPrewarmTask:
             await asyncio.sleep(_CHECK_INTERVAL)
 
     async def _run_pass(self) -> None:
-        if not (settings.groq_api_key or settings.nvidia_api_key):
+        if not settings.ai_configured:
             return   # no AI configured at all — nothing to warm
         from app.services import ai_service
 

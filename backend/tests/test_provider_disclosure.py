@@ -1,7 +1,7 @@
 """The internal `_provider` tag must not cross the HTTP boundary.
 
 Every waterfall return path in ai_service stamps the result with `_provider`
-(e.g. "groq/openai/gpt-oss-120b") so per-provider latency can be attributed in
+(e.g. "openrouter/<model>") so per-provider latency can be attributed in
 metrics. It is operational telemetry, not part of any API contract — nothing in
 the frontend reads it — and publishing it tells a caller which vendor and which
 exact model backs each feature, and lets them detect from the outside when the
@@ -19,7 +19,7 @@ import pytest
 from app.services import ai_service
 
 
-PROVIDER_TAG = "groq/some-internal-model-id"
+PROVIDER_TAG = "openrouter/some-internal-model-id"
 
 
 @pytest.fixture
@@ -51,9 +51,7 @@ def stub_provider(monkeypatch):
             "_provider": PROVIDER_TAG,
         }
 
-    for fn in ("_call_groq", "_call_openrouter", "_call_nvidia", "_call_gemini"):
-        if hasattr(ai_service, fn):
-            monkeypatch.setattr(ai_service, fn, _ok)
+    monkeypatch.setattr(ai_service, "_call_openrouter", _ok)
     ai_service._prompt_cache.clear() if hasattr(ai_service._prompt_cache, "clear") else None
     yield
 

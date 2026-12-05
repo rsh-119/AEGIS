@@ -14,7 +14,6 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 from sqlalchemy import text
 
-from app.core import groq_circuit_breaker
 from app.core.cache import cache
 from app.core.config import get_settings
 from app.core.database import engine
@@ -32,22 +31,15 @@ def _all_circuit_statuses() -> list[dict]:
 
     There is no generic breaker registry to consult: app/core/circuit_breaker.py
     was a registry with no callers (nothing ever called get_breaker), so it
-    always returned an empty list and was removed. The two breakers that are
-    real are open-coded in their own modules — IndianAPI's 429 backoff in
-    indianapi_service._blocked_until, and the Groq streaming breaker in
-    app.core.groq_circuit_breaker — and are folded in here."""
+    always returned an empty list and was removed. The one breaker that is
+    real is open-coded in its own module — IndianAPI's 429 backoff in
+    indianapi_service._blocked_until — and is folded in here."""
     statuses: list[dict] = []
     if indianapi_blocked():
         statuses.append({
             "name": "indianapi", "state": "open", "failures": 0,
             "total_trips": 0, "seconds_until_retry": indianapi_backoff_remaining(),
         })
-    # Groq streaming breaker (app.core.groq_circuit_breaker) — folded in the
-    # same way, but deliberately NOT added to _CRITICAL below: a stream
-    # outage degrades to non-streaming JSON via the still-working waterfall,
-    # a UX regression, not an outage worth pulling the pod from rotation for.
-    if groq_circuit_breaker.is_open():
-        statuses.append(groq_circuit_breaker.status())
     return statuses
 
 
@@ -159,10 +151,8 @@ async def full_status(request: Request):
         "uptime_s": round(time.time() - _START),
         "readonly": settings.readonly_mode,
         "ai": {
-            "primary":    "groq",
-            "fallback":   "nvidia/deepseek",
-            "groq_key":   bool(settings.groq_api_key),
-            "nvidia_key": bool(settings.nvidia_api_key),
+            "provider":       "openrouter",
+            "configured":     settings.ai_configured,
         },
         "cache":            cache.stats(),
         "circuit_breakers": _all_circuit_statuses(),

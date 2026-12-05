@@ -55,9 +55,7 @@ def stub_ai_provider(monkeypatch):
             "sentiment_reason": "ok", "suggested_questions": ["q?"],
         }
 
-    for fn in ("_call_groq", "_call_openrouter", "_call_nvidia", "_call_gemini"):
-        if hasattr(ai_service, fn):
-            monkeypatch.setattr(ai_service, fn, _ok)
+    monkeypatch.setattr(ai_service, "_call_openrouter", _ok)
     yield
 
 

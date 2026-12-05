@@ -236,7 +236,7 @@ class PortfolioReview(Base):
 
 
 class AICache(Base):
-    """Caches AI-generated analysis (NVIDIA/Groq/OpenRouter) to avoid repeat API calls."""
+    """Caches AI-generated analysis (OpenRouter) to avoid repeat API calls."""
 
     __tablename__ = "ai_cache"
 

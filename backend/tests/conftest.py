@@ -37,12 +37,7 @@ os.environ.update({
     # External services — off or fake so nothing leaves the machine unmocked.
     "INDIANAPI_ENABLED": "false",
     "INDIANAPI_KEY": "fake-indianapi-key",
-    "GROQ_API_KEY": "fake-groq-key",
-    "GROQ_API_KEY_2": "",
-    "GROQ_API_KEY_3": "",
     "OPENROUTER_API_KEY": "fake-openrouter-key",
-    "NVIDIA_API_KEY": "fake-nvidia-key",
-    "GEMINI_API_KEY": "",
     "RESEND_API_KEY": "",
     "SENTRY_DSN": "",
     "GOOGLE_CLIENT_ID": "test-client-id.apps.googleusercontent.com",

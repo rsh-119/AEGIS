@@ -81,8 +81,8 @@ groups:
           panic: P2
         annotations:
           summary: "AI provider errors spiking"
-          description: "More than 20 AI errors in last 15 minutes. Check Groq/NVIDIA quotas."
-          runbook: "Check ai_service logs; check rate limits at groq.com and build.nvidia.com"
+          description: "More than 20 AI errors in last 15 minutes. Check OpenRouter quota/credits."
+          runbook: "Check ai_service logs; check rate limits/credits at openrouter.ai"
 
       # ── P2: Cache miss rate high ─────────────────────────────────────────────
       - alert: HighCacheMissRate

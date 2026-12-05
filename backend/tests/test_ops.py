@@ -211,8 +211,8 @@ async def test_health_status_reports_key_presence_not_key_values(client):
     r = await client.get("/health/status")
     assert r.status_code == 200
     body = r.json()
-    assert isinstance(body["ai"]["groq_key"], bool)
-    for secret in (settings.groq_api_key, settings.nvidia_api_key, settings.jwt_secret_key):
+    assert isinstance(body["ai"]["configured"], bool)
+    for secret in (settings.openrouter_api_key, settings.jwt_secret_key):
         if secret:
             assert secret not in r.text
 
@@ -254,7 +254,7 @@ async def test_metrics_records_requests_by_route_template_not_raw_path(client):
 
 async def test_metrics_contains_no_secrets(client):
     body = (await client.get("/metrics")).text
-    for secret in (settings.jwt_secret_key, settings.database_url, settings.groq_api_key):
+    for secret in (settings.jwt_secret_key, settings.database_url, settings.openrouter_api_key):
         if secret:
             assert secret not in body
 

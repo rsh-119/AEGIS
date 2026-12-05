@@ -159,7 +159,7 @@ async def lifespan(app: FastAPI):
 
     cache.connect(settings.redis_url)
     await init_db()
-    if not (settings.groq_api_key or settings.nvidia_api_key):
+    if not settings.ai_configured:
         logger.warning("No AI keys configured — AI features will be disabled.")
     if settings.readonly_mode:
         logger.warning("READONLY MODE is active — write operations are blocked.")
@@ -240,9 +240,9 @@ app.include_router(admin_router)
 async def health_legacy():
     return {
         "status":        "ok",
-        "ai_primary":    "groq" if settings.groq_api_key else "none",
-        "ai_model":      settings.groq_model,
-        "ai_configured": bool(settings.nvidia_api_key or settings.groq_api_key),
+        "ai_primary":    "openrouter" if settings.openrouter_api_key else "none",
+        "ai_model":      settings.openrouter_model,
+        "ai_configured": settings.ai_configured,
         "market":        "NSE/BSE (India)",
         "readonly":      settings.readonly_mode,
         "cache":         cache.stats(),

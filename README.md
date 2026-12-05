@@ -44,7 +44,7 @@
 ### AI-Powered Analysis
 | Feature | Description |
 |---|---|
-| **AI Stock Analysis** | Multi-provider LLM waterfall (Groq → NVIDIA → OpenRouter) for valuation, risk, and outlook |
+| **AI Stock Analysis** | LLM analysis via OpenRouter for valuation, risk, and outlook |
 | **Company Health Diagnosis** | Flags declining revenue, margin pressure, rising debt, and negative news signals |
 | **Concall Summaries** | AI-generated earnings call summaries — key highlights, guidance, risks in seconds |
 | **Grounded AI Q&A** | Ask anything about a stock; leadership and price questions use live data, never stale training memory |
@@ -93,7 +93,7 @@
 | **Backend** | FastAPI, Python 3.12, Pydantic v2, SQLAlchemy 2.0 (async) |
 | **Database** | PostgreSQL 17 with asyncpg driver |
 | **Cache** | Redis 7 with in-memory fallback |
-| **AI / LLM** | Groq (`openai/gpt-oss-120b` primary, `-20b` fallback), OpenRouter, NVIDIA NIM, Gemini — multi-step waterfall routing |
+| **AI / LLM** | OpenRouter — single key, single model (`OPENROUTER_MODEL`), no fallback |
 | **Market Data** | IndianAPI, NSE direct, AMFI, Alpha Vantage (no yfinance) |
 | **Auth** | JWT (python-jose) + bcrypt |
 | **Observability** | Prometheus, Alertmanager, structured logging |
@@ -165,7 +165,7 @@ aegis/
   what production runs; pyenv/uv pick this up automatically from
   `.python-version`
 - Docker and Docker Compose (for the database)
-- A free [Groq API key](https://console.groq.com)
+- An [OpenRouter API key](https://openrouter.ai/keys)
 
 ---
 
@@ -191,7 +191,7 @@ cp .env.example .env            # then open .env and fill in your keys
 ```
 
 Edit `.env` and set at minimum:
-- `GROQ_API_KEY` — free at [console.groq.com](https://console.groq.com)
+- `OPENROUTER_API_KEY` — from [openrouter.ai/keys](https://openrouter.ai/keys)
 - `DATABASE_URL` — already set correctly for the Docker Postgres above
 
 ```bash
@@ -267,17 +267,8 @@ config in `prometheus.yml` (there is a commented-out block ready for it) or set
 | `JWT_SECRET_KEY` | **Yes** in prod | Signs access and refresh tokens (`openssl rand -hex 32`). With `APP_ENV=production` and this unset the app exits at startup; in development an ephemeral secret is generated so local runs need no setup |
 | `INDIANAPI_KEY` | **Yes** for market data | The sole live market-data source. Without it quotes, charts and fundamentals all return "no data" — the app still starts |
 | `INDIANAPI_ENABLED` | No | `false` hard-stops all IndianAPI calls when the monthly quota is spent. Default `true` |
-| `GROQ_API_KEY` | No | Primary AI provider — free at [console.groq.com](https://console.groq.com) |
-| `GROQ_API_KEY_2` / `GROQ_API_KEY_3` | No | Extra Groq keys; the waterfall round-robins across them to widen the free-tier token budget |
-| `GROQ_MODEL` | No | Default: `openai/gpt-oss-120b` |
-| `OPENROUTER_API_KEY` | No | OpenRouter key — second step in the waterfall |
-| `OPENROUTER_MODEL` | No | Default: `nvidia/nemotron-3-super-120b-a12b:free` |
-| `NVIDIA_API_KEY` | No | NVIDIA NIM key — last-resort fallback (correct but slow) |
-| `NVIDIA_MODEL` | No | Default: `deepseek-ai/deepseek-v4-flash` |
-| `GEMINI_API_KEY` | No | Free-tier key used as a fast first attempt for portfolio review/Q&A only |
-| `GEMINI_MODEL` | No | Default: `gemini-3.6-flash` |
-| `DOC_MODEL_DETAILED` | No | Groq model behind the "Deep Reasoning" document tier. Default: `openai/gpt-oss-120b`. Blank disables the tier |
-| `DOC_MODEL_STANDARD` | No | Groq model behind the "Standard" document tier. Default: `openai/gpt-oss-20b`. Blank disables the tier |
+| `OPENROUTER_API_KEY` | **Yes** for AI | The only AI provider. Without it every AI feature returns "AI temporarily unavailable" — the app still starts |
+| `OPENROUTER_MODEL` | No | Default: `nvidia/nemotron-3-ultra-550b-a55b:free` |
 | `AI_TIMEOUT_SECONDS` | No | Default: `60` |
 | `REDIS_URL` | No | Default: `redis://localhost:6379`. Falls back to an in-memory cache if unreachable — see the caveat under [Notes](#notes) |
 | `ADMIN_API_KEY` | No | Sent as the `X-Admin-Key` header. Gates `GET /health/status`, `GET /metrics` and `DELETE /api/cache` in production — all fail closed until it is set |
@@ -460,8 +451,8 @@ pytest -m "not slow"         # skip perf/load/live-SSE
 The suite runs against a **real** PostgreSQL and Redis rather than fakes —
 `docker compose up -d db redis` provides both — and builds its schema with
 `alembic upgrade head`, never `create_all()`, so it exercises the schema
-production gets. Every external service (IndianAPI, Groq, OpenRouter, NVIDIA,
-Gemini, Google, Resend) is mocked at its own call boundary; `INDIANAPI_ENABLED`
+production gets. Every external service (IndianAPI, OpenRouter, Google,
+Resend) is mocked at its own call boundary; `INDIANAPI_ENABLED`
 is `false` throughout, so the tests run against the worst realistic case of no
 market data at all.
 
@@ -530,8 +521,7 @@ kubectl apply -f k8s/configmap.yaml
 kubectl create secret generic aegis-secrets -n aegis \
   --from-literal=DATABASE_URL="postgresql+asyncpg://user:pass@host/aegis" \
   --from-literal=INDIANAPI_KEY="..." \
-  --from-literal=GROQ_API_KEY="gsk_..." \
-  --from-literal=NVIDIA_API_KEY="nvapi-..." \
+  --from-literal=OPENROUTER_API_KEY="sk-or-..." \
   --from-literal=JWT_SECRET_KEY="$(openssl rand -hex 32)" \
   --from-literal=ADMIN_API_KEY="$(openssl rand -hex 32)" \
   --from-literal=TOTP_ENCRYPTION_KEY="$(python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
@@ -567,7 +557,7 @@ process multiplies their cost.
 |---|---|
 | SSE price-stream hub (`services/price_stream_service.py`) | One poll loop per ticker *per process* — N× calls against IndianAPI's metered monthly quota for the same viewers |
 | In-process prompt cache (`services/ai_service.py`) | Hit rate splits N ways; repeated prompts re-bill full LLM calls |
-| Circuit breakers (IndianAPI, Groq streaming) | Each process trips and recovers independently — N× the intended failure budget |
+| IndianAPI circuit breaker | Each process trips and recovers independently — N× the intended failure budget |
 
 Rate limiting and session/refresh state are already shared correctly through
 Redis and are not the constraint. To scale horizontally, move the SSE hub and
@@ -638,7 +628,7 @@ allowlist restricting it to the proxy), then re-run
 
 - Tickers default to `.NS` (NSE); append `.BO` for BSE (e.g., `RELIANCE.BO`)
 - The 30-day price projection is a statistical model — clearly labelled in the UI. Not a prediction
-- The AI waterfall tries Groq first (`openai/gpt-oss-120b`, then `-20b`), then OpenRouter, then NVIDIA NIM. Portfolio review/Q&A try a free-tier Gemini key first. Any one key is sufficient; the chain fails quietly and moves on
+- All AI features call OpenRouter with one key and one model (`OPENROUTER_MODEL`). There is no fallback provider or model: a failed call returns "AI temporarily unavailable"
 - Redis is optional in development — the backend falls back to an in-memory cache. In **production it is not really optional**: rate limits become per-instance, and refresh-token reuse detection fails closed (`POST /api/auth/refresh` returns 503 by design rather than accepting a token it cannot verify)
 - `READONLY_MODE=true` blocks writes but deliberately keeps login, refresh, logout and all reads working, so an incident degrades the site to read-only browsing rather than to anonymous-only. Writes under `/api/auth` (register, profile edit, password change/reset, guest sync, 2FA setup) stay blocked
 

@@ -278,7 +278,7 @@ async def test_openapi_schema_exposes_no_secret_values(client):
     settings = get_settings()
     body = (await client.get("/openapi.json")).text
     for secret in (settings.jwt_secret_key, settings.database_url,
-                   settings.groq_api_key, settings.totp_encryption_key):
+                   settings.openrouter_api_key, settings.totp_encryption_key):
         if secret:
             assert secret not in body, "OpenAPI schema contains a configured secret value"
     assert "hashed_password" not in body
