@@ -26,6 +26,14 @@ class Settings(BaseSettings):
     indianapi_key: str = ""
     indianapi_enabled: bool = True   # set False when monthly quota is exhausted
 
+    # Price-alert evaluator (services/alert_service.py). Runs only during NSE
+    # market hours plus one pass after close. Each pass makes at most
+    # ceil(distinct NSE alert tickers / 40) + ceil(BSE / 40) IndianAPI calls,
+    # and never more than ALERT_EVAL_DAILY_UPSTREAM_BUDGET calls per IST day.
+    alert_eval_enabled: bool = True
+    alert_eval_interval_seconds: int = 900       # 15 min between passes
+    alert_eval_daily_upstream_budget: int = 60   # IndianAPI calls/day, hard cap
+
     # Empty by default on purpose (no shared placeholder string) — main.py's
     # lifespan fails loudly at startup in production if this is still unset,
     # and generates a random per-process secret in development so local runs
