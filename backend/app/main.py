@@ -169,6 +169,11 @@ async def lifespan(app: FastAPI):
     asyncio.create_task(_prewarm())
     from app.services.home_refresh_service import home_refresh
     from app.services.prewarm_service import ai_prewarm_task
+    from app.services.alert_service import alert_evaluator
+
+    # Not behind the 90s prewarm delay: it has its own short startup delay,
+    # and only reads the quote cache / one batch call per pass.
+    alert_evaluator.start()
 
     async def _start_background():
         await asyncio.sleep(90)
@@ -180,6 +185,7 @@ async def lifespan(app: FastAPI):
     yield
     home_refresh.stop()
     ai_prewarm_task.stop()
+    alert_evaluator.stop()
     from app.services.price_stream_service import price_stream_hub
     price_stream_hub.shutdown()
     logger.info("Aegis API shutting down")
